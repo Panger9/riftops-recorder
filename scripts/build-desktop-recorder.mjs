@@ -38,6 +38,31 @@ const zipName = `OBS-Studio-${obsVersion}-Windows-x64.zip`;
 const zip = path.join(cache, zipName);
 const extracted = path.join(cache, obsVersion);
 
+/**
+ * The OBS release zip. With GITHUB_TOKEN (CI) it goes through the API as an
+ * authenticated request, which GitHub keeps serving when it throttles anonymous
+ * downloads; three attempts ride out a passing 5xx.
+ */
+async function downloadObs() {
+  const token = process.env.GITHUB_TOKEN;
+  const headers = token ? { Authorization: `Bearer ${token}`, "X-GitHub-Api-Version": "2022-11-28" } : {};
+  let url = `https://github.com/obsproject/obs-studio/releases/download/${obsVersion}/${zipName}`;
+  if (token) {
+    const release = await fetch(`https://api.github.com/repos/obsproject/obs-studio/releases/tags/${obsVersion}`, { headers });
+    if (!release.ok) throw new Error(`OBS release lookup failed: ${release.status}`);
+    const asset = (await release.json()).assets?.find((candidate) => candidate.name === zipName);
+    if (!asset) throw new Error(`${zipName} is missing in the OBS ${obsVersion} release`);
+    url = asset.url;
+  }
+  for (let attempt = 1; ; attempt++) {
+    const response = await fetch(url, { headers: { ...headers, Accept: "application/octet-stream" } });
+    if (response.ok) return pipeline(Readable.fromWeb(response.body), createWriteStream(zip));
+    if (attempt === 3 || response.status < 500) throw new Error(`OBS download failed: ${response.status}`);
+    console.log(`OBS download failed with ${response.status}, retrying`);
+    await new Promise((resolve) => setTimeout(resolve, attempt * 15_000));
+  }
+}
+
 // Ships next to the recorder in the installer; the GPL requires the license and a way to the source.
 function notice() {
   return [
@@ -65,9 +90,7 @@ async function sha256(file) {
 mkdirSync(cache, { recursive: true });
 if (!existsSync(zip) || (await sha256(zip)) !== obsZipSha256) {
   console.log(`Downloading ${zipName}`);
-  const response = await fetch(`https://github.com/obsproject/obs-studio/releases/download/${obsVersion}/${zipName}`);
-  if (!response.ok) throw new Error(`OBS download failed: ${response.status}`);
-  await pipeline(Readable.fromWeb(response.body), createWriteStream(zip));
+  await downloadObs();
   if ((await sha256(zip)) !== obsZipSha256) throw new Error("OBS download does not match the pinned checksum");
 }
 if (!existsSync(path.join(extracted, "bin/64bit/obs.dll"))) {
