@@ -12,9 +12,10 @@
 //! take the `recording` event as the first video frame.
 //!
 //! Capture: OBS game capture on the game window (works in fullscreen, with
-//! the game's own audio). If the game cannot be hooked, for example because
-//! another recorder already holds the hook, it falls back to window capture,
-//! which needs windowed or borderless mode.
+//! the game's own audio). There is no window capture: its picture is worse
+//! and it needs windowed mode. Until the hook delivers frames the recorder
+//! waits; another recorder in the same game records alongside (the desktop
+//! app warns about known ones).
 
 use std::{
     io::{BufRead, Write},
@@ -24,10 +25,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use libobs_simple::sources::windows::{
-    GameCaptureSourceBuilder, ObsGameCaptureMode, ObsHookableSourceTrait, ObsWindowCaptureMethod,
-    WindowCaptureSourceBuilder,
-};
+use libobs_simple::sources::windows::{GameCaptureSourceBuilder, ObsGameCaptureMode, ObsHookableSourceTrait};
 use libobs_window_helper::{get_all_windows, is_window_in_use_by_other_instance, WindowInfo, WindowSearchMode};
 use libobs_wrapper::{
     context::ObsContext,
@@ -49,8 +47,6 @@ use windows::Win32::{
 
 /// How long the game window may take to appear after the app starts us.
 const WINDOW_WAIT: Duration = Duration::from_secs(120);
-/// How long game capture may take to hook before window capture takes over.
-const HOOK_WAIT: Duration = Duration::from_secs(20);
 /// Recordings are at most this tall; larger windows are scaled down.
 const MAX_HEIGHT: u32 = 1080;
 const AUDIO_KBPS: i64 = 160;
@@ -173,54 +169,28 @@ fn pick_encoder(context: &ObsContext) -> ObsVideoEncoderType {
     .unwrap_or(ObsVideoEncoderType::OBS_X264)
 }
 
-enum Capture {
-    Game,
-    Window,
-}
-
-/// Adds game capture for the window and waits until it delivers frames.
-/// Falls back to window capture when the hook does not come.
-fn add_capture(scene: &mut ObsSceneRef, context: &ObsContext, window: &WindowInfo, commands: &Receiver<String>) -> Capture {
-    let taken = is_window_in_use_by_other_instance(window.pid).unwrap_or(false);
-    if !taken {
-        let builder = context
-            .source_builder::<GameCaptureSourceBuilder, _>("game")
-            .unwrap_or_else(|error| fail(format!("game capture: {error:?}")))
-            .set_capture_mode(ObsGameCaptureMode::CaptureSpecificWindow)
-            .set_window_raw(window.obs_id.as_str())
-            .set_capture_cursor(true);
-        let builder = builder.set_capture_audio(true).unwrap_or_else(|error| fail(format!("game audio: {error:?}")));
-        let source = builder.build().unwrap_or_else(|error| fail(format!("game capture: {error:?}")));
-        let mut hooked = source
-            .source_specific_signals()
-            .on_hooked()
-            .unwrap_or_else(|error| fail(format!("game capture signal: {error:?}")));
-        let item = scene.add_source(source).unwrap_or_else(|error| fail(format!("game capture: {error:?}")));
-        let started = Instant::now();
-        while started.elapsed() < HOOK_WAIT {
-            if hooked.try_recv().is_ok() {
-                return Capture::Game;
-            }
-            if stop_requested(commands, Duration::from_millis(200)) {
-                emit(json!({ "event": "stopped", "sizeBytes": 0 }));
-                std::process::exit(0);
-            }
-        }
-        let _ = scene.remove_scene_item(item);
-    }
-
+/// Adds game capture for the window and waits until it delivers frames, as
+/// long as the game runs: the app sends `stop` when it ends.
+fn add_capture(scene: &mut ObsSceneRef, context: &ObsContext, window: &WindowInfo, commands: &Receiver<String>) {
     let builder = context
-        .source_builder::<WindowCaptureSourceBuilder, _>("window")
-        .unwrap_or_else(|error| fail(format!("window capture: {error:?}")))
+        .source_builder::<GameCaptureSourceBuilder, _>("game")
+        .unwrap_or_else(|error| fail(format!("game capture: {error:?}")))
+        .set_capture_mode(ObsGameCaptureMode::CaptureSpecificWindow)
         .set_window_raw(window.obs_id.as_str())
-        .set_capture_method(ObsWindowCaptureMethod::MethodWgc)
-        .set_client_area(true)
-        .set_cursor(true);
-    let builder = builder.set_capture_audio(true).unwrap_or_else(|error| fail(format!("window audio: {error:?}")));
-    builder
-        .add_to_scene(scene)
-        .unwrap_or_else(|error| fail(format!("window capture: {error:?}")));
-    Capture::Window
+        .set_capture_cursor(true);
+    let builder = builder.set_capture_audio(true).unwrap_or_else(|error| fail(format!("game audio: {error:?}")));
+    let source = builder.build().unwrap_or_else(|error| fail(format!("game capture: {error:?}")));
+    let mut hooked = source
+        .source_specific_signals()
+        .on_hooked()
+        .unwrap_or_else(|error| fail(format!("game capture signal: {error:?}")));
+    scene.add_source(source).unwrap_or_else(|error| fail(format!("game capture: {error:?}")));
+    while hooked.try_recv().is_err() {
+        if stop_requested(commands, Duration::from_millis(200)) {
+            emit(json!({ "event": "stopped", "sizeBytes": 0 }));
+            std::process::exit(0);
+        }
+    }
 }
 
 fn main() {
@@ -244,6 +214,12 @@ fn main() {
             return;
         }
     };
+    // Programs with OBS's own hook (OBS Studio, Streamlabs …) share its names:
+    // a second capture would break theirs. The game is left to them.
+    if is_window_in_use_by_other_instance(window.pid).unwrap_or(false) {
+        emit(json!({ "event": "taken" }));
+        return;
+    }
     let (width, height) = client_size(window.handle).unwrap_or_else(|| fail("game window has no size"));
     let (out_width, out_height) = output_size(width, height);
 
@@ -264,7 +240,7 @@ fn main() {
     let mut scene = context
         .scene("main", Some(0))
         .unwrap_or_else(|error| fail(format!("scene: {error:?}")));
-    let capture = add_capture(&mut scene, &context, &window, &commands);
+    add_capture(&mut scene, &context, &window, &commands);
 
     let mut output_settings = context.data().unwrap_or_else(|error| fail(format!("{error:?}")));
     let _ = output_settings.set_string("path", args.out.to_string_lossy().as_ref());
@@ -321,7 +297,7 @@ fn main() {
         "width": out_width,
         "height": out_height,
         "encoder": encoder_name,
-        "capture": match capture { Capture::Game => "game", Capture::Window => "window" },
+        "capture": "game",
     }));
 
     while !stop_requested(&commands, Duration::from_millis(500)) {}

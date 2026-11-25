@@ -15,7 +15,7 @@ builds `riftops-recorder.exe` and copies the needed part of the official OBS Stu
 ## Try it
 
 ```bash
-desktop/recorder/dist/riftops-recorder.exe --out test.mp4 --log test.log --exe notepad.exe
+desktop/recorder/dist/riftops-recorder.exe --out test.mp4 --log test.log --exe "League of Legends.exe"
 ```
 
-Type `stop` to finish the file. Windows without a game hook fall back to window capture after 20 seconds.
+Type `stop` to finish the file. Recording starts once game capture delivers frames; the target must draw with Direct3D, OpenGL or Vulkan (a game, not Notepad). There is no window capture fallback.
